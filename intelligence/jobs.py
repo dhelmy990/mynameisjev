@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
 from time import monotonic, time
@@ -39,6 +40,9 @@ def initialize(db):
             input_id TEXT NOT NULL, kind TEXT, name TEXT, version INTEGER, questions TEXT,
             status TEXT NOT NULL, created_at REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
             finished_at REAL, result TEXT, error TEXT
+        );
+        CREATE TABLE IF NOT EXISTS job_audit_outbox (
+            job_id TEXT PRIMARY KEY, event TEXT NOT NULL, fields TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS pending_jobs ON jobs(app_id, input_id) WHERE finished_at IS NULL;
         CREATE INDEX IF NOT EXISTS job_expiry ON jobs(finished_at);
@@ -254,20 +258,44 @@ def _cleanup(db, root, startup=False):
 
 
 def _claim(db, last_app):
-    # Rotate by app ID, keeping FIFO order within each application.
+    # Drain expired jobs even for disabled apps, then rotate active apps FIFO.
     with db:
         db.execute('BEGIN IMMEDIATE')
         job = db.execute('''
-            SELECT j.*,a.name AS app_name,i.text,i.audio,i.images,i.transcript
+            SELECT j.*,a.name AS app_name,i.text,i.audio,i.images,i.transcript,
+                   j.created_at<=:cutoff AS expired
             FROM jobs j JOIN apps a ON j.app_id=a.id
             JOIN inputs i ON i.id=j.input_id AND i.app_id=j.app_id
-            WHERE j.finished_at IS NULL AND j.status='queued' AND a.status='active'
-            ORDER BY j.app_id<=?, j.app_id, j.rowid LIMIT 1
-        ''', (last_app,)).fetchone()
-        if job:
+            WHERE j.finished_at IS NULL AND j.status='queued'
+              AND (a.status='active' OR j.created_at<=:cutoff)
+            ORDER BY expired DESC, j.app_id<=:last_app, j.app_id, j.rowid LIMIT 1
+        ''', {'cutoff': time() - _DEADLINE, 'last_app': last_app}).fetchone()
+        if job and not job['expired']:
             state = 'transcribing' if job['audio'] and job['transcript'] is None else 'inferring'
             db.execute('UPDATE jobs SET status=?,attempts=attempts+1 WHERE id=?', (state, job['id']))
         return job
+
+
+def _remaining(deadline):
+    seconds = deadline - time()
+    if seconds <= 0:
+        raise TimeoutError
+    return seconds
+
+
+def _deliver(db, audit, event, fields):
+    # At least once: a crash after append but before deletion may replay the event.
+    if audit(event, **fields) is False:
+        return False
+    db.execute('DELETE FROM job_audit_outbox WHERE job_id=?', (fields['job_id'],))
+    return True
+
+
+def _replay(db, audit):
+    while rows := db.execute('SELECT event,fields FROM job_audit_outbox ORDER BY rowid LIMIT 64').fetchall():
+        for event, fields in rows:
+            if not _deliver(db, audit, event, json.loads(fields)):
+                return
 
 
 def _execute(db, root, engine, job, audit):
@@ -283,7 +311,7 @@ def _execute(db, root, engine, job, audit):
         fields['model'] = ','.join(sorted({q['model'] for q in questions.values()}))
     error = result = None
     status = 'failed'
-    if time() >= deadline:
+    if job['expired'] or time() >= deadline:
         error = {'code': 'deadline_exceeded'}
     elif job['attempts'] >= _ATTEMPTS:
         error = {'code': 'attempts_exhausted'}
@@ -291,7 +319,7 @@ def _execute(db, root, engine, job, audit):
         try:
             if job['audio'] and transcript is None:
                 audio = folder / 'audio.mp3'
-                transcript = engine.transcribe(audio)
+                transcript = engine.transcribe(audio, timeout=_remaining(deadline))
                 with db:
                     db.execute('BEGIN IMMEDIATE')
                     db.execute('UPDATE inputs SET transcript=? WHERE id=? AND app_id=?',
@@ -301,8 +329,6 @@ def _execute(db, root, engine, job, audit):
                 audio.unlink(missing_ok=True)
                 if not active:
                     return
-            if time() >= deadline:
-                raise TimeoutError
             if not questions:
                 payload = {'input_id': job['input_id']}
             else:
@@ -310,7 +336,7 @@ def _execute(db, root, engine, job, audit):
                 images = [folder / name for name in json.loads(job['images'])]
                 start = monotonic()
                 try:
-                    answers = engine.infer(questions, text, images)
+                    answers = engine.infer(questions, text, images, timeout=_remaining(deadline))
                 finally:
                     fields['inference_ms'] = round((monotonic() - start) * 1000)
                 if not isinstance(answers, dict) or answers.keys() != questions.keys():
@@ -342,20 +368,29 @@ def _execute(db, root, engine, job, audit):
                                  (job['id'],)).rowcount
         else:
             changed = _finish(db, job, status, result, json.dumps(error) if error else None)
+            if changed:
+                if error:
+                    fields['code'] = error['code']
+                fields['finished_at'] = datetime.fromtimestamp(time(), timezone.utc).isoformat()
+                db.execute('INSERT INTO job_audit_outbox(job_id,event,fields) VALUES (?,?,?)',
+                           (job['id'], f'job_{status}', json.dumps(fields)))
     if changed:
-        if error:
-            fields['code'] = error['code']
-        audit('job_retried' if status == 'queued' else f'job_{status}', **fields)
+        if status == 'queued':
+            audit('job_retried', **fields)
+        else:
+            _deliver(db, audit, f'job_{status}', fields)
 
 
 def work(root: Path, engine, stop, audit):
     with closing(connect(root)) as db:
         _cleanup(db, root, startup=True)
+        _replay(db, audit)
         last_app = ''
         next_cleanup = monotonic() + 60
         while not stop.is_set():
             if monotonic() >= next_cleanup:
                 _cleanup(db, root)
+                _replay(db, audit)
                 next_cleanup = monotonic() + 60
             job = _claim(db, last_app)
             if job is None:

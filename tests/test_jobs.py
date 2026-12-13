@@ -53,12 +53,12 @@ class Engine:
         self.transcriptions = 0
         self.requests = []
 
-    def transcribe(self, audio):
+    def transcribe(self, audio, *, timeout):
         self.transcriptions += 1
         self.recording = audio.read_bytes()
         return 'Starts at seven'
 
-    def infer(self, questions, text, images):
+    def infer(self, questions, text, images, *, timeout):
         self.requests.append((questions, text, [image.read_bytes() for image in images]))
         return {key: '07:00' for key in questions}
 
@@ -144,7 +144,7 @@ def test_protected_input(db, tmp_path, monkeypatch, png):
 
 def test_restart(db, tmp_path, mp3):
     class Interrupted(Engine):
-        def infer(self, questions, text, images):
+        def infer(self, questions, text, images, *, timeout):
             raise SystemExit
 
     source = jobs.submit(db, tmp_path, 'a', {}, None, mp3, [])
@@ -205,10 +205,10 @@ def test_late_inference_cannot_overwrite_cancellation(db, tmp_path):
     submit(db, tmp_path, app='b')
 
     class CancelDuringInference(Engine):
-        def infer(self, questions, text, images):
+        def infer(self, questions, text, images, *, timeout):
             if not self.requests:
                 jobs.cancel(db, 'a', job['job_id'])
-            return super().infer(questions, text, images)
+            return super().infer(questions, text, images, timeout=timeout)
 
     run(tmp_path, CancelDuringInference())
     state = jobs.get_job(db, 'a', job['job_id'])
@@ -253,7 +253,7 @@ def test_backpressure_per_app_and_global(db, tmp_path):
 
 def test_safe_failure_and_bounded_retries(db, tmp_path):
     class Failing(Engine):
-        def infer(self, questions, text, images):
+        def infer(self, questions, text, images, *, timeout):
             if text == 'invalid':
                 error = ValueError('untrusted response')
                 error.question = 'start'
@@ -283,3 +283,86 @@ def test_queue_deadline(db, tmp_path, monkeypatch):
     run(tmp_path, engine)
     assert jobs.get_job(db, 'a', job['job_id'])['error']['code'] == 'deadline_exceeded'
     assert engine.requests == []
+
+
+def test_disabled_apps_release_expired_slots(db, tmp_path, monkeypatch):
+    now = 1000
+    monkeypatch.setattr(jobs, 'time', lambda: now)
+    for app in 'abcd':
+        db.execute("INSERT OR IGNORE INTO apps VALUES (?, ?, 'active')", (app, app))
+        for _ in range(16):
+            submit(db, tmp_path, app=app)
+    db.execute("UPDATE apps SET status='disabled'")
+    now += 3600
+    engine = Engine()
+    events = run(tmp_path, engine, 64)
+    assert all(event == 'job_failed' and fields['code'] == 'deadline_exceeded'
+               for event, fields in events)
+    assert engine.requests == []
+    db.execute("INSERT INTO apps VALUES ('e','e','active')")
+    assert submit(db, tmp_path, app='e')['status'] == 'queued'
+
+
+def test_engine_calls_share_remaining_lifetime(db, tmp_path, monkeypatch, mp3):
+    now = 1000.0
+    monkeypatch.setattr(jobs, 'time', lambda: now)
+    budgets = []
+
+    class TimedEngine(Engine):
+        def transcribe(self, audio, *, timeout):
+            nonlocal now
+            budgets.append(timeout)
+            now += 1.5
+            return super().transcribe(audio, timeout=timeout)
+
+        def infer(self, questions, text, images, *, timeout):
+            nonlocal now
+            budgets.append(timeout)
+            now += 1
+            return super().infer(questions, text, images, timeout=timeout)
+
+    request = {'decision': 'start', 'version': 1}
+    publication = {'name': 'start', 'version': 1, 'response_schema': {}, 'questions': {
+        'answer': {'model': 'llm', 'instructions': ['app', 'child']},
+    }}
+    job = jobs.submit(db, tmp_path, 'a', request, publication, mp3, [])
+    now += 3597.75
+    run(tmp_path, TimedEngine())
+    assert budgets == [2.25, 0.75]
+    assert jobs.get_job(db, 'a', job['job_id'])['error']['code'] == 'deadline_exceeded'
+
+
+@pytest.mark.parametrize('terminal', ['completed', 'failed'])
+def test_terminal_audit_replays_until_written(db, tmp_path, monkeypatch, terminal):
+    now = 1000.0
+    monkeypatch.setattr(jobs, 'time', lambda: now)
+    monkeypatch.setenv('INTELLIGENCE_RESULT_TTL_SECONDS', '1')
+    job = submit(db, tmp_path)
+    if terminal == 'failed':
+        now += 3601
+    attempts = []
+    stop = Event()
+
+    def unavailable(event, **fields):
+        attempts.append((event, fields))
+        if len(attempts) == 1:
+            raise SystemExit
+        stop.set()
+        return False
+
+    with pytest.raises(SystemExit):
+        jobs.work(tmp_path, Engine(), stop, unavailable)
+    assert jobs.get_job(db, 'a', job['job_id'])['status'] == terminal
+    now += 2
+    timer = Timer(3, stop.set)
+    timer.start()
+    try:
+        jobs.work(tmp_path, Engine(), stop, unavailable)
+    finally:
+        timer.cancel()
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert attempts[0][0] == f'job_{terminal}'
+    assert attempts[0][1]['job_id'] == job['job_id']
+    assert run(tmp_path, Engine()) == [attempts[0]]
+    new_job = submit(db, tmp_path)
+    assert run(tmp_path, Engine())[0][1]['job_id'] == new_job['job_id']
