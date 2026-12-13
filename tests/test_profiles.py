@@ -21,21 +21,23 @@ def run(tmp_path, monkeypatch):
     monkeypatch.setattr(tuning, "_swap_pages", lambda: swaps)
     monkeypatch.setattr(tuning, "perf_counter", lambda: clock)
 
-    def measure(*, faster=None, wrong=False, swap=False, slow_image=False):
+    def measure(*, faster=None, wrong=False, swap=False, slow_image=False, cold_delay=0):
         @contextmanager
         def running(root, profile, *, threads, batch_size):
             nonlocal clock, swaps
             assert root == tmp_path and profile == "default"
             candidate = (threads, batch_size) == faster
             seconds = 1 if candidate else 2
+            first_transcription_delay = cold_delay if candidate else 0
             clock += 5  # server startup, not part of a warm request
             if candidate and swap:
                 swaps += 1
 
             def transcribe(path):
-                nonlocal clock
+                nonlocal clock, first_transcription_delay
                 assert path == audio
-                clock += 1
+                clock += 1 + first_transcription_delay
+                first_transcription_delay = 0
                 return "The number is seven!"
 
             def infer(questions, text, images):
@@ -67,10 +69,13 @@ def run(tmp_path, monkeypatch):
     return measure
 
 
+def test_no_measured_improvement_leaves_profile_absent(run, tmp_path):
+    assert run()["selected"] == "default"
+    assert not (tmp_path / "latitude-3420.json").exists()
+
+
 def test_profile_selection(run, tmp_path):
     target = tmp_path / "latitude-3420.json"
-    assert run(faster=(8, 1024))["selected"] == "default"  # unmeasured settings
-    assert not target.exists()
     report = run(faster=(2, 256))
     assert report["selected"] == "latitude-3420"
     assert json.loads(target.read_text()) == {"threads": 2, "batch_size": 256}
@@ -89,6 +94,15 @@ def test_regression(run, tmp_path):
     report = run(faster=(4, 256), wrong=True)
     assert report["selected"] == "default"
     assert min(row["accuracy"] for row in report["measurements"]) == 0.75
+    assert not (tmp_path / "latitude-3420.json").exists()
+
+
+def test_slower_cold_media_is_not_offset_by_faster_text_and_suite(run, tmp_path):
+    report = run(faster=(2, 512), cold_delay=2)
+    candidate = report["measurements"][1]
+    assert candidate["cold_s"] == {"text": 1, "mp3_image": 4, "suite": 1}
+    assert candidate["jobs_per_s"] > report["measurements"][0]["jobs_per_s"]
+    assert report["selected"] == "default"
     assert not (tmp_path / "latitude-3420.json").exists()
 
 

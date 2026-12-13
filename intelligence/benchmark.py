@@ -149,8 +149,8 @@ def _improves(row: dict, baseline: dict) -> bool:
         and row["jobs_per_s"] > baseline["jobs_per_s"]
         and row["p50_s"] <= baseline["p50_s"]
         and row["p95_s"] <= baseline["p95_s"]
-        and row["startup_s"] + sum(row["cold_s"].values())
-        <= baseline["startup_s"] + sum(baseline["cold_s"].values())
+        and row["startup_s"] <= baseline["startup_s"]
+        and all(seconds <= baseline["cold_s"][name] for name, seconds in row["cold_s"].items())
         and all(median(times) <= median(baseline["warm_s"][name])
                 for name, times in row["warm_s"].items())
     )
