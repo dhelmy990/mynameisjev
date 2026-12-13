@@ -9,6 +9,8 @@ from fastapi import HTTPException
 from jsonschema import Draft202012Validator
 
 
+_MAX_INSTRUCTION_BYTES = 16 * 1024
+_MAX_SNAPSHOT_BYTES = 512 * 1024
 _NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
 # Keep patterns translatable to llama.cpp and bounded for Python's backtracking
 # validator: only individual atoms repeat, with at most one variable repetition.
@@ -43,6 +45,12 @@ def _name(value):
     _require(isinstance(value, str) and _NAME.fullmatch(value), "Invalid name")
 
 
+def _instruction_bytes(text):
+    size = len(text.encode("utf-8"))
+    _require(size <= _MAX_INSTRUCTION_BYTES, "Instruction text too large")
+    return size
+
+
 def put_context(db, app_id, kind, name, instructions) -> None:
     if kind == "app_context":
         _require(name == "", "Application context has no name")
@@ -50,6 +58,7 @@ def put_context(db, app_id, kind, name, instructions) -> None:
         _require(kind in ("suite_context", "child_context"), "Invalid context kind")
         _name(name)
     _require(isinstance(instructions, str) and instructions.strip(), "Expected instruction text")
+    _instruction_bytes(instructions)
     db.execute(
         """INSERT INTO contexts (app_id, kind, name, instructions) VALUES (?, ?, ?, ?)
            ON CONFLICT (app_id, kind, name) DO UPDATE SET instructions=excluded.instructions""",
@@ -172,7 +181,7 @@ def publish(db, app_id, kind, name, definition) -> dict:
         if "suite_context" in definition:
             _name(definition["suite_context"])
         questions = definition.get("questions")
-        _require(isinstance(questions, dict) and questions, "Expected suite questions")
+        _require(isinstance(questions, dict) and 1 <= len(questions) <= 64, "Expected 1–64 suite questions")
 
     answers = {}
     for key, question in questions.items():
@@ -185,10 +194,17 @@ def publish(db, app_id, kind, name, definition) -> dict:
         shared = [_context(db, app_id, "app_context", "")]
         if "suite_context" in definition:
             shared.append(_context(db, app_id, "suite_context", definition["suite_context"]))
+        # Each question will contain its own copy of the shared layers on disk.
+        # Charge them up front and stop loading children when the budget runs out.
+        shared_bytes = sum(_instruction_bytes(text) for text in shared)
+        remaining = _MAX_SNAPSHOT_BYTES - shared_bytes * len(questions)
+        _require(remaining >= 0, "Publication too large")
         frozen = {}
         for key, question in questions.items():
             item = question.copy()
             child = _context(db, app_id, "child_context", item.pop("child_context"))
+            remaining -= _instruction_bytes(child)
+            _require(remaining >= 0, "Publication too large")
             item["instructions"] = [*shared, child]
             frozen[key] = item
         version = db.execute(
@@ -202,6 +218,8 @@ def publish(db, app_id, kind, name, definition) -> dict:
         }
         snapshot = json.dumps({"name": name, "version": version, "questions": frozen,
                                "response_schema": _object(result)}, ensure_ascii=False)
+        # Also count JSON escaping, choices and the generated response schema.
+        _require(len(snapshot.encode("utf-8")) <= _MAX_SNAPSHOT_BYTES, "Publication too large")
         db.execute(
             "INSERT INTO publications (app_id, kind, name, version, snapshot) VALUES (?, ?, ?, ?, ?)",
             (app_id, kind, name, version, snapshot),

@@ -197,3 +197,45 @@ def test_unsupported_schema(db, schema):
     with pytest.raises(HTTPException) as error:
         publish(db, "a", "decisions", "read", {"model": "llm", "child_context": "start", "schema": schema})
     assert error.value.status_code == 422
+
+
+def test_instruction_limit_counts_utf8_bytes_and_preserves_previous_text(db):
+    text = "é" * 8192
+    put_context(db, "a", "child_context", "start", text)
+    with pytest.raises(HTTPException) as error:
+        put_context(db, "a", "child_context", "start", text + "x")
+    assert error.value.status_code == 422
+    published = publish(db, "a", "decisions", "read", {"model": "llm", "child_context": "start"})
+    assert published["questions"]["answer"]["instructions"] == ["app", text]
+
+
+def test_suite_question_limit(db):
+    questions = {f"q{i}": {"model": "llm", "child_context": "start"} for i in range(65)}
+    with pytest.raises(HTTPException) as error:
+        publish(db, "a", "suites", "read", {"questions": questions})
+    assert error.value.status_code == 422
+    del questions["q64"]
+    published = publish(db, "a", "suites", "read", {"questions": questions})
+    assert published["version"] == 1
+    assert len(published["questions"]) == 64
+
+
+def test_repeated_contexts_count_toward_publication_budget(db):
+    for kind, name in [("app_context", ""), ("suite_context", "rules"), ("child_context", "start")]:
+        put_context(db, "a", kind, name, "é" * 8192)
+    questions = {f"q{i}": {"model": "llm", "child_context": "start"} for i in range(11)}
+    with pytest.raises(HTTPException) as error:
+        publish(db, "a", "suites", "read", {"questions": questions, "suite_context": "rules"})
+    assert error.value.status_code == 422
+    assert list_versions(db, "a", "suites") == []
+    published = publish(db, "a", "suites", "read", {"questions": questions})
+    assert published["version"] == 1
+
+
+def test_publication_budget_includes_discovery_schema(db):
+    # The answer enum appears both on the question and in the result schema.
+    definition = {"model": "llm", "child_context": "start", "schema": {"enum": ["é" * 135000]}}
+    with pytest.raises(HTTPException) as error:
+        publish(db, "a", "decisions", "read", definition)
+    assert error.value.status_code == 422
+    assert list_versions(db, "a", "decisions") == []
