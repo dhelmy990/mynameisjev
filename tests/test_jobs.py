@@ -198,19 +198,30 @@ def test_ownership_and_cancellation(db, tmp_path):
     assert jobs.stats(db)['queued'] == 1
     assert jobs.stats(db)['cancelled'] == 2
     assert {job['status'] for job in jobs.list_jobs(db, 'a')} == {'cancelled'}
+    events = run(tmp_path, Engine())
+    cancellations = [fields for event, fields in events if event == 'job_cancelled']
+    assert [fields['job_id'] for fields in cancellations] == [pending['job_id'], another['job_id']]
+    assert all(fields['app_id'] == 'a' and fields['app_name'] == 'alpha' for fields in cancellations)
+    submit(db, tmp_path, app='b')
+    assert [event for event, _ in run(tmp_path, Engine())] == ['job_completed']
 
 
-def test_late_inference_cannot_overwrite_cancellation(db, tmp_path):
+def test_late_inference_cannot_overwrite_cancellation(db, tmp_path, monkeypatch):
+    now = 0
+    monkeypatch.setattr(jobs, 'monotonic', lambda: now)
     job = submit(db, tmp_path)
     submit(db, tmp_path, app='b')
 
     class CancelDuringInference(Engine):
         def infer(self, questions, text, images, *, timeout):
+            nonlocal now
             if not self.requests:
                 jobs.cancel(db, 'a', job['job_id'])
+                now += 61
             return super().infer(questions, text, images, timeout=timeout)
 
-    run(tmp_path, CancelDuringInference())
+    events = run(tmp_path, CancelDuringInference())
+    assert [name for name, _ in events] == ['job_cancelled', 'job_completed']
     state = jobs.get_job(db, 'a', job['job_id'])
     assert state['status'] == 'cancelled' and 'result' not in state
 
@@ -366,3 +377,47 @@ def test_terminal_audit_replays_until_written(db, tmp_path, monkeypatch, termina
     assert run(tmp_path, Engine()) == [attempts[0]]
     new_job = submit(db, tmp_path)
     assert run(tmp_path, Engine())[0][1]['job_id'] == new_job['job_id']
+
+
+@pytest.mark.parametrize('key,deadline,expected', [
+    ('start', False, {'code': 'engine_failed', 'question': 'start'}),
+    ('start', True, {'code': 'deadline_exceeded', 'question': 'start'}),
+    ('untrusted exception text', True, {'code': 'deadline_exceeded'}),
+])
+def test_backend_error_identifies_only_registered_question(db, tmp_path, monkeypatch, key, deadline, expected):
+    now = 10
+    monkeypatch.setattr(jobs, 'time', lambda: now)
+
+    class BackendUnavailable(Engine):
+        def infer(self, questions, text, images, *, timeout):
+            nonlocal now
+            if deadline:
+                now += timeout
+            exc = RuntimeError('private backend diagnostics')
+            exc.question = key
+            raise exc
+
+    job = submit(db, tmp_path)
+    events = run(tmp_path, BackendUnavailable())
+    state = jobs.get_job(db, 'a', job['job_id'])
+    assert state['status'] == 'failed' and state['error'] == expected
+    assert 'private backend diagnostics' not in str([events, state])
+    assert 'untrusted exception text' not in str([events, state])
+
+
+def test_startup_removes_only_worker_transcription_directories(db, tmp_path):
+    scratch = tmp_path / 'transcription'
+    orphan = scratch / 'pcm-interrupted'
+    orphan.mkdir(parents=True)
+    (orphan / 'audio.wav').write_bytes(b'private')
+    other = scratch / 'other'
+    other.mkdir()
+    (other / 'audio.wav').write_bytes(b'keep')
+    (scratch / 'pcm-file').write_bytes(b'also keep')
+    (scratch / 'pcm-link').symlink_to(other, target_is_directory=True)
+    submit(db, tmp_path)
+    run(tmp_path, Engine())
+    assert not orphan.exists()
+    assert (other / 'audio.wav').read_bytes() == b'keep'
+    assert (scratch / 'pcm-file').read_bytes() == b'also keep'
+    assert (scratch / 'pcm-link').is_symlink()

@@ -195,7 +195,7 @@ def stats(db) -> dict:
     return dict(db.execute('SELECT status,count(*) FROM jobs GROUP BY status'))
 
 
-def _finish(db, job, status, result=None, error=None):
+def _finish(db, job, status, fields, result=None, error=None):
     # Called under the writer lock. A late model response cannot undo cancellation.
     now = time()
     changed = db.execute('''
@@ -207,14 +207,30 @@ def _finish(db, job, status, result=None, error=None):
         db.execute('''
             UPDATE inputs SET expires_at=? WHERE id=? AND app_id=? AND expires_at IS NULL
         ''', (expiry, job['input_id'], job['app_id']))
+        fields['finished_at'] = datetime.fromtimestamp(now, timezone.utc).isoformat()
+        db.execute('INSERT INTO job_audit_outbox(job_id,event,fields) VALUES (?,?,?)',
+                   (job['id'], f'job_{status}', json.dumps(fields)))
     return changed
+
+
+def _cancel(db, app_id, job_id=None):
+    pending = db.execute('''
+        SELECT j.id,j.app_id,j.input_id,a.name AS app_name FROM jobs j JOIN apps a ON a.id=j.app_id
+        WHERE j.app_id=? AND j.finished_at IS NULL AND (? IS NULL OR j.id=?)
+    ''', (app_id, job_id, job_id)).fetchall()
+    cancelled = []
+    for job in pending:
+        fields = dict(app_id=app_id, app_name=job['app_name'], job_id=job['id'])
+        if _finish(db, job, 'cancelled', fields):
+            cancelled.append(job['id'])
+    return cancelled
 
 
 def cancel(db, app_id, job_id):
     with db:
         db.execute('BEGIN IMMEDIATE')
         job = get_job(db, app_id, job_id)
-        if not _finish(db, {'id': job_id, 'app_id': app_id, 'input_id': job['input_id']}, 'cancelled'):
+        if not _cancel(db, app_id, job_id):
             raise HTTPException(409, 'Job already finished')
         job['status'] = 'cancelled'
         return job
@@ -222,10 +238,7 @@ def cancel(db, app_id, job_id):
 
 def cancel_pending(db, app_id):
     """Cancel uncompleted jobs inside the caller's revocation transaction."""
-    pending = db.execute('''
-        SELECT id,app_id,input_id FROM jobs WHERE app_id=? AND finished_at IS NULL
-    ''', (app_id,)).fetchall()
-    return [job['id'] for job in pending if _finish(db, job, 'cancelled')]
+    return _cancel(db, app_id)
 
 
 def _cleanup(db, root, startup=False):
@@ -247,6 +260,11 @@ def _cleanup(db, root, startup=False):
                 shutil.rmtree(folder)
         # Reconcile crashes between filesystem writes and SQLite commits.
         if startup:
+            scratch = root / 'transcription'
+            if not scratch.is_symlink():
+                for folder in scratch.glob('pcm-*'):
+                    if not folder.is_symlink() and folder.is_dir():
+                        shutil.rmtree(folder)
             for folder in (root / 'inputs').glob('inp_*'):
                 if not re.fullmatch(r'inp_[0-9a-f]{32}', folder.name):
                     continue
@@ -311,6 +329,7 @@ def _execute(db, root, engine, job, audit):
         fields['model'] = ','.join(sorted({q['model'] for q in questions.values()}))
     error = result = None
     status = 'failed'
+    question = None
     if job['expired'] or time() >= deadline:
         error = {'code': 'deadline_exceeded'}
     elif job['attempts'] >= _ATTEMPTS:
@@ -348,13 +367,11 @@ def _execute(db, root, engine, job, audit):
                     payload['answers'] = answers
             result = json.dumps(payload, allow_nan=False)
             status = 'completed'
-        except ValueError as exc:
-            error = {'code': 'invalid_output' if 'inference_ms' in fields else 'transcription_failed'}
+        except Exception as exc:
             question = getattr(exc, 'question', None)
-            if isinstance(question, str) and question in questions:
-                error['question'] = question
-        except Exception:
-            if job['attempts'] + 1 < _ATTEMPTS:
+            if isinstance(exc, ValueError):
+                error = {'code': 'invalid_output' if 'inference_ms' in fields else 'transcription_failed'}
+            elif job['attempts'] + 1 < _ATTEMPTS:
                 status = 'queued'
             else:
                 error = {'code': 'engine_failed'}
@@ -367,13 +384,11 @@ def _execute(db, root, engine, job, audit):
             changed = db.execute("UPDATE jobs SET status='queued' WHERE id=? AND finished_at IS NULL",
                                  (job['id'],)).rowcount
         else:
-            changed = _finish(db, job, status, result, json.dumps(error) if error else None)
-            if changed:
-                if error:
-                    fields['code'] = error['code']
-                fields['finished_at'] = datetime.fromtimestamp(time(), timezone.utc).isoformat()
-                db.execute('INSERT INTO job_audit_outbox(job_id,event,fields) VALUES (?,?,?)',
-                           (job['id'], f'job_{status}', json.dumps(fields)))
+            if error:
+                fields['code'] = error['code']
+                if isinstance(question, str) and question in questions:
+                    error['question'] = question
+            changed = _finish(db, job, status, fields, result, json.dumps(error) if error else None)
     if changed:
         if status == 'queued':
             audit('job_retried', **fields)
@@ -387,11 +402,14 @@ def work(root: Path, engine, stop, audit):
         _replay(db, audit)
         last_app = ''
         next_cleanup = monotonic() + 60
+        next_replay = monotonic() + 1
         while not stop.is_set():
             if monotonic() >= next_cleanup:
                 _cleanup(db, root)
-                _replay(db, audit)
                 next_cleanup = monotonic() + 60
+            if monotonic() >= next_replay:
+                _replay(db, audit)
+                next_replay = monotonic() + 1
             job = _claim(db, last_app)
             if job is None:
                 stop.wait(0.25)
