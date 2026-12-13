@@ -1,10 +1,10 @@
-# Intelligence Module
+# mynameisjev
 
 Use the Intelligence Module API to run registered decisions against text, MP3 recordings and images. OpenJev selects from named choices. Qwen returns structured data or free-form text.
 
 The service runs on Linux with a local CPU inference worker. A single [llama.cpp b9670](https://github.com/ggml-org/llama.cpp/releases/tag/b9670) server hosts Qwen3.5-4B Q4_K_M and its vision projector. [OpenJev](https://github.com/jev-skills/openjev-multimodal) handles choice probabilities; [whisper.cpp](https://github.com/ggml-org/whisper.cpp) transcribes MP3s.
 
-**Client setup:** use the HTTP endpoints directly, or install the CLI with `uv tool install git+https://github.com/sze-ru/intelligence_module.git`. Ask the operator for the HTTPS base URL and set `INTELLIGENCE_URL`. For local testing the default URL is `http://127.0.0.1:8787`. See [operator setup](#operator-setup) to host the service.
+**Client setup:** use the HTTP endpoints directly, or install the CLI with `uv tool install git+https://github.com/dhelmy990/mynameisjev.git`. Ask the operator for the HTTPS base URL and set `INTELLIGENCE_URL`. For local testing the default URL is `http://127.0.0.1:8787`. See [operator setup](#operator-setup) to host the service.
 
 If you already have an application key, start with [Discover registered suites](#discover-registered-suites). Configure questions only when onboarding an application or publishing a new version.
 
@@ -181,8 +181,8 @@ Record the request ID and job ID when reporting errors to the operator. Keep pri
 Use an unprivileged Linux account with Git, [uv](https://docs.astral.sh/uv/), Python 3.11+, CMake, a C++ compiler, Make, curl, tar, sha256sum and FFmpeg. The setup script builds the inference tools and downloads about 3.6 GB of checksum-verified models. Allow additional space for compilation.
 
 ```bash
-git clone https://github.com/sze-ru/intelligence_module.git
-cd intelligence_module
+git clone https://github.com/dhelmy990/mynameisjev.git
+cd mynameisjev
 uv sync --frozen --no-dev
 source .venv/bin/activate
 bash scripts/setup-models.sh
