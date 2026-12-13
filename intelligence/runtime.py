@@ -48,9 +48,13 @@ def _settings(root: Path, profile: str, threads: int | None, batch_size: int | N
         if threads is None and batch_size is None:
             return 4, 512
     elif profile == "latitude-3420" and threads is None and batch_size is None:
+        from .benchmark import _CONFIGS
+
         try:
             data = json.loads((root / "latitude-3420.json").read_text(encoding="utf-8"))
             threads, batch_size = data["threads"], data["batch_size"]
+            if set(data) != {"threads", "batch_size"} or (threads, batch_size) not in _CONFIGS:
+                raise ValueError
         except (OSError, ValueError, KeyError, TypeError):
             raise ValueError("Missing or invalid latitude-3420 profile") from None
     else:

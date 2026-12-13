@@ -11,9 +11,10 @@ import httpx
 import pytest
 from openjev.backends.llamacpp import LlamaBackend
 from openjev.config import Settings
+from openjev.errors import APIError
 from PIL import Image
 
-from intelligence import runtime
+from intelligence import inference, runtime
 from intelligence.inference import Engine
 
 
@@ -64,6 +65,20 @@ def model(tmp_path):
             yield Engine(tmp_path, 4, backend, runner), requests, replies
         finally:
             runner.run(backend.close())
+
+
+@pytest.mark.parametrize("status", [503, 504, 529])
+def test_backend_outage_is_safe_and_retryable(model, monkeypatch, status):
+    engine, _, _ = model
+
+    async def outage(path, payload):
+        raise APIError("private backend detail", status)
+
+    monkeypatch.setattr(engine.backend, "call", outage)
+    with pytest.raises(RuntimeError) as failure:
+        engine.infer({"start": TIME}, "Monday", [])
+    assert failure.value.question == "start"
+    assert "private backend detail" not in str(failure.value)
 
 
 def test_incomplete_distribution(model):
@@ -137,6 +152,81 @@ def test_standalone_free_text(model):
     assert instructions.index("app rules") < instructions.index("summarize")
 
 
+def test_inference_deadline_is_shared_and_reports_the_expiring_question(model, monkeypatch):
+    engine, requests, _ = model
+    clock = [100.0]
+    monkeypatch.setattr(engine.runner.get_loop(), "time", lambda: clock[0])
+    call = engine.backend.call
+
+    async def timed_call(path, payload):
+        clock[0] += 0.6
+        return await call(path, payload)
+
+    monkeypatch.setattr(engine.backend, "call", timed_call)
+    with pytest.raises(RuntimeError) as failure:
+        engine.infer({"one": TIME, "two": TIME, "three": TIME}, "Monday", [], timeout=1)
+    assert failure.value.question == "two"
+    assert len(requests) == 2
+
+
+def test_inference_cancels_inflight_request(model, monkeypatch):
+    engine, _, _ = model
+    cancelled = []
+
+    async def delayed_call(path, payload):
+        try:
+            await asyncio.sleep(0.2)
+        except asyncio.CancelledError:
+            cancelled.append(path)
+            raise
+
+    monkeypatch.setattr(engine.backend, "call", delayed_call)
+    with pytest.raises(RuntimeError) as failure:
+        engine.infer({"start": TIME}, "Monday", [], timeout=0.01)
+    assert failure.value.question == "start"
+    assert cancelled == ["/v1/chat/completions"]
+
+
+@pytest.mark.parametrize(("budget", "limits"), [(10, [10, 7]), (2000, [30, 900])])
+def test_transcription_shares_remaining_budget_between_processes(model, monkeypatch, budget, limits):
+    engine, _, _ = model
+    clock = [100.0]
+    observed = []
+
+    def run(command, **kwargs):
+        observed.append(kwargs["timeout"])
+        clock[0] += 3
+        return subprocess.CompletedProcess(command, 0, stdout="Transcript")
+
+    monkeypatch.setattr(inference, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(subprocess, "run", run)
+    assert engine.transcribe(Path("audio.mp3"), timeout=budget) == "Transcript"
+    assert observed == limits
+
+
+def test_transcription_timeout_is_retryable_without_exposing_audio_path(model, monkeypatch):
+    engine, _, _ = model
+
+    def timeout(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    with pytest.raises(RuntimeError) as failure:
+        engine.transcribe(Path("private.mp3"), timeout=1)
+    assert "private.mp3" not in str(failure.value)
+
+
+def test_expired_budget_starts_neither_decoder_nor_inference(model, monkeypatch):
+    engine, requests, _ = model
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("started expired job"))
+    with pytest.raises(RuntimeError):
+        engine.transcribe(Path("audio.mp3"), timeout=0)
+    with pytest.raises(RuntimeError) as failure:
+        engine.infer({"start": TIME}, "Monday", [], timeout=0)
+    assert failure.value.question == "start"
+    assert not requests
+
+
 def test_transcription_uses_private_pcm_and_cleans_up(model, tmp_path):
     engine, _, _ = model
     audio = tmp_path / "original.mp3"
@@ -170,10 +260,10 @@ def test_doctor_rejects_unverified_models(tmp_path):
 @pytest.mark.parametrize(("profile", "overrides", "values"), [
     ("default", {}, ("4", "512")),
     ("default", {"threads": 2, "batch_size": 128}, ("2", "128")),
-    ("latitude-3420", {}, ("6", "256")),
+    ("latitude-3420", {}, ("2", "256")),
 ])
 def test_runtime_private_cpu_server_and_profiles(tmp_path, monkeypatch, profile, overrides, values):
-    (tmp_path / "latitude-3420.json").write_text('{"threads":6,"batch_size":256}')
+    (tmp_path / "latitude-3420.json").write_text('{"threads":2,"batch_size":256}')
     monkeypatch.setattr(runtime, "doctor", lambda root: {"ffmpeg": True})
     monkeypatch.setenv("INTELLIGENCE_ADMIN_KEY", "not-for-child-processes")
     launched = []
@@ -221,3 +311,15 @@ def test_bad_profile_cannot_start(tmp_path, overrides):
     with pytest.raises(ValueError):
         with runtime.running(tmp_path, "default", **overrides):
             pytest.fail("invalid CPU settings accepted")
+
+
+@pytest.mark.parametrize("stored", [
+    None, "{", "[]", '{"threads":2}', '{"threads":2.0,"batch_size":512}',
+    '{"threads":6,"batch_size":256}', '{"threads":2,"batch_size":128}',
+])
+def test_target_profile_requires_measured_pair(tmp_path, stored):
+    if stored is not None:
+        (tmp_path / "latitude-3420.json").write_text(stored)
+    with pytest.raises(ValueError):
+        with runtime.running(tmp_path, "latitude-3420"):
+            pytest.fail("unmeasured profile accepted")

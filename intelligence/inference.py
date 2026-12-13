@@ -9,9 +9,12 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 
+import httpx
 from jsonschema import Draft202012Validator
 from openjev.backends.llamacpp import LlamaBackend
+from openjev.errors import APIError
 from openjev.media import sanitize_image
 from openjev.schema import Choice, Evaluation
 from openjev.service import Evaluator
@@ -21,6 +24,12 @@ from PIL import Image
 class QuestionError(ValueError):
     def __init__(self, question: str):
         super().__init__("Question inference failed")
+        self.question = question
+
+
+class BackendError(RuntimeError):
+    def __init__(self, question: str):
+        super().__init__("Inference backend unavailable")
         self.question = question
 
 
@@ -99,20 +108,24 @@ class Engine:
     backend: LlamaBackend
     runner: asyncio.Runner
 
-    def infer(self, questions: dict, text: str, images: list[Path]) -> dict:
-        return self.runner.run(self._infer(questions, text, images))
+    def infer(self, questions: dict, text: str, images: list[Path], *,
+              timeout: float | None = None) -> dict:
+        budget = 2400 if timeout is None else min(2400, timeout)
+        deadline = self.runner.get_loop().time() + budget
+        return self.runner.run(self._infer(questions, text, images, deadline))
 
-    async def _infer(self, questions: dict, text: str, images: list[Path]) -> dict:
+    async def _infer(self, questions: dict, text: str, images: list[Path], deadline: float) -> dict:
         answers = {}
         urls = None
         content = None
-        # Reserve time for transcription and queue bookkeeping inside the job deadline.
-        deadline = asyncio.get_running_loop().time() + 2400
+        loop = asyncio.get_running_loop()
         for key, question in questions.items():
             try:
+                if loop.time() >= deadline:
+                    raise TimeoutError
                 async with asyncio.timeout_at(deadline):
                     if urls is None:
-                        urls = [_image_url(path) for path in images]
+                        urls = [await asyncio.to_thread(_image_url, path) for path in images]
                     instructions = "\n\n".join(question["instructions"])
                     if question["model"] == "jev":
                         answers[key] = await _classify(
@@ -122,17 +135,32 @@ class Engine:
                         if content is None:
                             content = [{"type": "text", "text": text}]
                             for url in urls:
-                                png = sanitize_image(url, self.backend.settings)
+                                png = await asyncio.to_thread(sanitize_image, url, self.backend.settings)
                                 content.append({"type": "image_url", "image_url": {"url": "data:image/png;base64," + png}})
                         answers[key] = await _generate(self.backend, instructions, question.get("schema"), content)
                     else:
                         raise ValueError("Unknown model")
-            except Exception:
+                    # Synchronous work may finish without yielding to the timeout callback.
+                    if loop.time() >= deadline:
+                        raise TimeoutError
+            except Exception as exc:
+                # OpenJev uses 502 for incomplete or malformed readouts, not outages.
+                if (isinstance(exc, (TimeoutError, ConnectionError, httpx.RequestError))
+                        or isinstance(exc, APIError) and exc.status in {429, 503, 504, 529}):
+                    raise BackendError(key) from None
                 # Never return a partial suite or expose backend responses or input paths.
                 raise QuestionError(key) from None
         return answers
 
-    def transcribe(self, audio: Path) -> str:
+    def transcribe(self, audio: Path, *, timeout: float | None = None) -> str:
+        deadline = monotonic() + (930 if timeout is None else min(930, timeout))
+
+        def remaining(cap: float) -> float:
+            seconds = deadline - monotonic()
+            if seconds <= 0:
+                raise TimeoutError
+            return min(cap, seconds)
+
         options = {"check": True, "stdin": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
                    "env": {"PATH": os.environ.get("PATH", os.defpath)}}
         try:
@@ -142,14 +170,21 @@ class Engine:
                     "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file",
                     "-f", "mp3", "-i", audio, "-t", "600", "-vn", "-ar", "16000", "-ac", "1",
                     "-c:a", "pcm_s16le", pcm,
-                ], stdout=subprocess.DEVNULL, timeout=30, **options)
+                ], stdout=subprocess.DEVNULL, timeout=remaining(30), **options)
                 result = subprocess.run([
                     self.root / "bin/whisper-cli", "-m", self.root / "models/ggml-base.bin",
                     "-f", pcm, "-l", "auto", "-t", str(self.threads), "-ng", "-nt", "-np",
-                ], stdout=subprocess.PIPE, encoding="utf-8", timeout=900, **options)
+                ], stdout=subprocess.PIPE, encoding="utf-8", timeout=remaining(900), **options)
                 transcript = result.stdout.strip()
+                if monotonic() >= deadline:
+                    raise TimeoutError
                 if transcript:
                     return transcript
-        except (OSError, subprocess.SubprocessError, UnicodeError):
+        except (OSError, subprocess.TimeoutExpired):
+            raise RuntimeError("Transcription backend unavailable") from None
+        except subprocess.CalledProcessError as exc:
+            if exc.cmd[0] != "ffmpeg":
+                raise RuntimeError("Transcription backend unavailable") from None
+        except UnicodeError:
             pass
         raise ValueError("Transcription failed")
