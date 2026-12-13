@@ -1,3 +1,4 @@
+import asyncio
 import hmac
 import json
 import logging
@@ -20,6 +21,9 @@ from . import jobs, registry, store
 
 MAX_UPLOAD = 52 * 1024 * 1024
 MAX_JSON = 256 * 1024
+
+
+UPLOAD_TIMEOUT_SECONDS = 60
 
 
 class RequestLimit:
@@ -260,7 +264,11 @@ def create_app(root: Path, *, admin_key=None, engine=None):
         if not admissions.acquire(blocking=False):
             raise HTTPException(429, 'Submissions busy', headers={'Retry-After': '5'})
         try:
-            data, audio, images = await submission(request)
+            try:
+                async with asyncio.timeout(UPLOAD_TIMEOUT_SECONDS):
+                    data, audio, images = await submission(request)
+            except TimeoutError:
+                raise HTTPException(408, 'Input upload timed out') from None
 
             def enqueue():
                 with closing(store.connect(root)) as db:

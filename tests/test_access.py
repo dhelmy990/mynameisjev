@@ -62,3 +62,27 @@ def test_interrupted_append_preserves_following_records(tmp_path, capsys):
     assert store.audit(tmp_path, 'job_completed', app_name='one')
     assert [row['event'] for row in store.log_entries(tmp_path)] == ['job_completed']
     assert 'line 1' in capsys.readouterr().err
+
+
+def test_stalled_uploads_release_admission_slots(tmp_path, monkeypatch):
+    import asyncio
+    import httpx
+    from intelligence import api
+
+    async def stalled():
+        yield b'{'
+        await asyncio.Event().wait()
+
+    async def exercise():
+        admin = 'x' * 48
+        transport = httpx.ASGITransport(app=create_app(tmp_path, admin_key=admin))
+        async with httpx.AsyncClient(transport=transport, base_url='http://localhost') as client:
+            account = await client.post('/v1/admin/apps/one/create', headers=bearer(admin))
+            client.headers.update(bearer(account.json()['api_key']))
+            monkeypatch.setattr(api, 'UPLOAD_TIMEOUT_SECONDS', 0.05)
+            for _ in range(2):
+                response = await client.post('/v1/inputs', headers={'Content-Length': '2'}, content=stalled())
+                assert response.status_code == 408
+            assert (await client.post('/v1/inputs', json={'text': 'hello'})).status_code == 202
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=5))

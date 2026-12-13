@@ -212,6 +212,8 @@ Set `INTELLIGENCE_DATA_DIR` to an owner-only directory outside your checkout (mo
 
 The service appends request, job and retrieval metadata to `logs/audit.jsonl`. **Audit records remain until the operator removes or archives them.** The `--since` option filters displayed records. Use the UTC timestamp, application name and job ID to correlate submission, completion and retrieval.
 
+Finish the request body within 60 seconds. HTTP `408` indicates an upload timeout. The gateway accepts two simultaneous submissions; retry `429` responses after the indicated delay.
+
 Each upload accepts one MP3 up to 10 minutes and four PNG, JPEG or WebP images up to 12 megapixels each. Each file is limited to 10 MiB. A suite supports 64 questions, with 16 KiB per instruction and 512 KiB for the expanded publication. Model context limits still apply. Each application can have 16 outstanding jobs, with 64 across the service. Cancel a job with `intelligence job cancel JOB_ID` or `DELETE /v1/jobs/{job_id}`.
 
 ### CPU tuning
