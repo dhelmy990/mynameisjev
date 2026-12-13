@@ -164,7 +164,10 @@ class Engine:
         options = {"check": True, "stdin": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
                    "env": {"PATH": os.environ.get("PATH", os.defpath)}}
         try:
-            with TemporaryDirectory(dir=self.root) as temp:
+            staging = self.root / "transcription"
+            staging.mkdir(mode=0o700, exist_ok=True)
+            staging.chmod(0o700)
+            with TemporaryDirectory(dir=staging, prefix="pcm-") as temp:
                 pcm = Path(temp) / "audio.wav"
                 subprocess.run([
                     "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file",

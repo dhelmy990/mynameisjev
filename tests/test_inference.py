@@ -229,6 +229,8 @@ def test_expired_budget_starts_neither_decoder_nor_inference(model, monkeypatch)
 
 def test_transcription_uses_private_pcm_and_cleans_up(model, tmp_path):
     engine, _, _ = model
+    staging = tmp_path / "transcription"
+    staging.mkdir(mode=0o755)
     audio = tmp_path / "original.mp3"
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=0.2", audio], check=True)
     # Substitute just the external model. Inspect the actual ffmpeg output at its boundary.
@@ -236,15 +238,22 @@ def test_transcription_uses_private_pcm_and_cleans_up(model, tmp_path):
     cli.parent.mkdir()
     cli.write_text('''#!/usr/bin/env python3
 import sys, wave
+from pathlib import Path
 args = sys.argv
 assert "-ng" in args and args[args.index("-l") + 1] == "auto"
-with wave.open(args[args.index("-f") + 1]) as pcm:
+source = Path(args[args.index("-f") + 1])
+assert source.parent.name.startswith("pcm-")
+assert source.parent.parent == Path(args[0]).parents[1] / "transcription"
+assert source.parent.stat().st_mode & 0o777 == 0o700
+with wave.open(str(source)) as pcm:
     assert (pcm.getnchannels(), pcm.getframerate(), pcm.getsampwidth()) == (1, 16000, 2)
 print("Monday attendance")
 ''')
     cli.chmod(0o700)
     assert engine.transcribe(audio) == "Monday attendance"
-    assert set(tmp_path.iterdir()) == {audio, cli.parent}
+    assert staging.stat().st_mode & 0o777 == 0o700
+    assert not any(staging.iterdir())
+    assert set(tmp_path.iterdir()) == {audio, cli.parent, staging}
 
 
 def test_doctor_rejects_unverified_models(tmp_path):
