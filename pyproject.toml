@@ -1,0 +1,26 @@
+[project]
+name = "intelligence-module"
+version = "0.1.0"
+description = "Application-scoped local decisions with OpenJev, Qwen and Whisper"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.115,<1", "uvicorn>=0.34,<1", "httpx>=0.28,<1",
+  "python-multipart>=0.0.22", "jsonschema>=4.23,<5", "pillow>=11.1,<13",
+  "openjev-multimodal @ git+https://github.com/jev-skills/openjev-multimodal.git@c23bba19751a7b3008c58a86f77f2cc2129357fc",
+]
+
+[project.scripts]
+intelligence = "intelligence.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8,<10"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["intelligence"]

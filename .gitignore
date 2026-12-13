@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+.superpowers/
+.worktrees/
+*.sqlite3*
+*.gguf
+*.bin
+*.jsonl
+*.mp3
+.env*
+docs/superpowers/
