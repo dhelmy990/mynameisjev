@@ -1,3 +1,4 @@
+import fcntl
 import hashlib
 import json
 import os
@@ -52,27 +53,38 @@ def utc_now():
 def audit(root, event, **fields):
     line = json.dumps(dict(timestamp=utc_now(), event=event, **fields), separators=(',', ':'))
     try:
-        fd = os.open(root / 'logs/audit.jsonl', os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        with os.fdopen(fd, 'wb', buffering=0) as stream:
-            encoded = (line + '\n').encode()
+        fd = os.open(root / 'logs/audit.jsonl', os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(fd, 'a+b', buffering=0) as stream:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            size = os.fstat(fd).st_size
+            # Preserve a partial line left by a crash, separating it from this record.
+            prefix = b'\n' if size and os.pread(fd, 1, size - 1) != b'\n' else b''
+            encoded = prefix + (line + '\n').encode()
             if stream.write(encoded) != len(encoded):
                 raise OSError('short audit write')
+        return True
     except OSError as exc:
         print(f'Audit write failed: {exc.strerror or exc}', file=sys.stderr)
+        return False
 
 
 def log_entries(root, app=None, since=None):
     path = root / 'logs/audit.jsonl'
     if not path.exists():
         return
-    with path.open() as file:
-        for line in file:
-            if not line.endswith('\n'):
+    with path.open('rb') as file:
+        for number, line in enumerate(file, 1):
+            if not line.endswith(b'\n'):
                 break
-            row = json.loads(line)
+            try:
+                row = json.loads(line)
+                timestamp = datetime.fromisoformat(row['timestamp']).timestamp()
+            except (ValueError, TypeError, KeyError):
+                print(f'Malformed audit entry at line {number}', file=sys.stderr)
+                continue
             if app and row.get('app_name') != app:
                 continue
-            if since and datetime.fromisoformat(row['timestamp']).timestamp() < since:
+            if since and timestamp < since:
                 continue
             yield row
 

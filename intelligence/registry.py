@@ -41,7 +41,7 @@ def _require(condition, detail="Invalid publication definition"):
         raise HTTPException(422, detail)
 
 
-def _name(value):
+def validate_name(value):
     _require(isinstance(value, str) and _NAME.fullmatch(value), "Invalid name")
 
 
@@ -56,7 +56,7 @@ def put_context(db, app_id, kind, name, instructions) -> None:
         _require(name == "", "Application context has no name")
     else:
         _require(kind in ("suite_context", "child_context"), "Invalid context kind")
-        _name(name)
+        validate_name(name)
     _require(isinstance(instructions, str) and instructions.strip(), "Expected instruction text")
     _instruction_bytes(instructions)
     db.execute(
@@ -113,7 +113,7 @@ def _validate_schema(schema, depth=0):
         fields = schema.get("properties")
         _require(isinstance(fields, dict))
         for key, field in fields.items():
-            _name(key)
+            validate_name(key)
             _validate_schema(field, depth + 1)
         required = schema.get("required", [])
         _require(isinstance(required, list) and all(isinstance(k, str) and k in fields for k in required))
@@ -136,7 +136,7 @@ def _object(properties):
 
 def _answer_schema(question, standalone):
     _require(isinstance(question, dict))
-    _name(question.get("child_context"))
+    validate_name(question.get("child_context"))
     fields = {"child_context", "model"}
     if question.get("model") == "llm":
         _require(question.keys() <= fields | {"schema"})
@@ -158,7 +158,7 @@ def _answer_schema(question, standalone):
         choices = question["choices"]
         _require(isinstance(choices, dict) and 2 <= len(choices) <= 255, "Expected 2–255 choices")
         for key, label in choices.items():
-            _name(key)
+            validate_name(key)
             _require(isinstance(label, str) and label.strip(), "Invalid choice label")
         choice = {"type": "string", "enum": list(choices)}
         probabilities = _object(dict.fromkeys(choices, probability))
@@ -171,7 +171,7 @@ def _check_kind(kind):
 
 def publish(db, app_id, kind, name, definition) -> dict:
     _check_kind(kind)
-    _name(name)
+    validate_name(name)
     _require(isinstance(definition, dict))
     standalone = kind == "decisions"
     if standalone:
@@ -179,13 +179,13 @@ def publish(db, app_id, kind, name, definition) -> dict:
     else:
         _require(definition.keys() <= {"suite_context", "questions"})
         if "suite_context" in definition:
-            _name(definition["suite_context"])
+            validate_name(definition["suite_context"])
         questions = definition.get("questions")
         _require(isinstance(questions, dict) and 1 <= len(questions) <= 64, "Expected 1–64 suite questions")
 
     answers = {}
     for key, question in questions.items():
-        _name(key)
+        validate_name(key)
         answers[key] = _answer_schema(question, standalone)
 
     # Serialize publishers and context edits from the first read through the insert.
@@ -229,7 +229,7 @@ def publish(db, app_id, kind, name, definition) -> dict:
 
 def get_version(db, app_id, kind, name, version) -> dict:
     _check_kind(kind)
-    _name(name)
+    validate_name(name)
     _require(type(version) is int and 0 < version < 2**63, "Invalid publication version")
     row = db.execute(
         "SELECT snapshot FROM publications WHERE app_id=? AND kind=? AND name=? AND version=?",

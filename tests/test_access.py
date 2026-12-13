@@ -39,3 +39,22 @@ def test_remote_admin_disabled(tmp_path):
         assert client.get('/v1/admin/apps').status_code == 404
         assert client.get('/v1/suites').status_code == 401
         assert client.post('/v1/registrations',json={'name':'x'},headers=bearer('invalid')).status_code == 401
+
+
+def test_short_declared_length_cannot_bypass_actual_limit(tmp_path):
+    from intelligence.api import MAX_JSON
+
+    with TestClient(create_app(tmp_path)) as client:
+        response = client.post('/v1/registrations', content=b' ' * (MAX_JSON + 1),
+                               headers={**bearer('untrusted'), 'Content-Length':'1'})
+        assert response.status_code == 413
+
+
+def test_interrupted_append_preserves_following_records(tmp_path, capsys):
+    from intelligence import store
+
+    store.initialize(tmp_path)
+    (tmp_path / 'logs/audit.jsonl').write_bytes(b'{"event":"part')
+    assert store.audit(tmp_path, 'job_completed', app_name='one')
+    assert [row['event'] for row in store.log_entries(tmp_path)] == ['job_completed']
+    assert 'line 1' in capsys.readouterr().err

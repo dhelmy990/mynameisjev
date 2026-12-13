@@ -13,7 +13,7 @@ from pathlib import Path
 import httpx
 from fastapi import HTTPException
 
-from . import jobs, store
+from . import jobs, registry, store
 from .api import create_app, parse_object, prepare
 
 
@@ -143,7 +143,10 @@ def remote(args, client):
     cmd, action = args.command, getattr(args,'action',None)
     name = getattr(args,'name',None)
     if name is not None:
-        store.check_name(name)
+        if cmd == 'app':
+            store.check_name(name)
+        else:
+            registry.validate_name(name)
     if cmd == 'app':
         if action == 'register':
             return send('POST','registrations',json={'name':name})
@@ -208,8 +211,7 @@ def run(args):
     admin = args.command == 'app' and args.action not in ('register','set-context')
     if args.command in ('doctor','serve','logs','queue','status','benchmark') or (admin and not url):
         return local(args,store.data_dir())
-    if not url:
-        raise ValueError('Set INTELLIGENCE_URL')
+    url = url or 'http://127.0.0.1:8787'
     parsed = httpx.URL(url)
     if parsed.scheme != 'https' and not (parsed.scheme=='http' and parsed.host in ('localhost','127.0.0.1','::1')):
         raise ValueError('Use HTTPS outside loopback')

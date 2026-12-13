@@ -22,6 +22,29 @@ MAX_UPLOAD = 52 * 1024 * 1024
 MAX_JSON = 256 * 1024
 
 
+class RequestLimit:
+    """Cap the actual stream even if a proxy forwards an incorrect length."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope['type'] != 'http':
+            return await self.app(scope, receive, send)
+        content_type = dict(scope['headers']).get(b'content-type', b'')
+        remaining = MAX_UPLOAD if content_type.startswith(b'multipart/form-data') else MAX_JSON
+
+        async def limited_receive():
+            nonlocal remaining
+            message = await receive()
+            remaining -= len(message.get('body', b''))
+            if remaining < 0:
+                raise HTTPException(413, 'Request too large')
+            return message
+
+        await self.app(scope, limited_receive, send)
+
+
 def parse_object(raw):
     def unique(pairs):
         data = dict(pairs)
@@ -125,6 +148,7 @@ def create_app(root: Path, *, admin_key=None, engine=None):
             await run_in_threadpool(thread.join)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(RequestLimit)
 
     @app.exception_handler(RequestValidationError)
     async def invalid(request, exc):
@@ -208,7 +232,7 @@ def create_app(root: Path, *, admin_key=None, engine=None):
     def poll(request: Request, job_id: str, owner=Depends(app_id)):
         with closing(store.connect(root)) as db:
             result = jobs.get_job(db,owner,job_id)
-        request.state.fields['job_id'] = job_id
+        request.state.fields.update(job_id=job_id, job_status=result['status'])
         return result
 
     @app.delete('/v1/jobs/{job_id}')
