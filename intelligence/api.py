@@ -7,7 +7,7 @@ import time
 from contextlib import asynccontextmanager, closing
 from functools import partial
 from pathlib import Path
-from threading import Event, Thread
+from threading import BoundedSemaphore, Event, Thread
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -32,7 +32,8 @@ class RequestLimit:
         if scope['type'] != 'http':
             return await self.app(scope, receive, send)
         content_type = dict(scope['headers']).get(b'content-type', b'')
-        remaining = MAX_UPLOAD if content_type.startswith(b'multipart/form-data') else MAX_JSON
+        upload = scope['path'] in ('/v1/jobs', '/v1/inputs') and content_type.startswith(b'multipart/form-data')
+        remaining = MAX_UPLOAD if upload else MAX_JSON
 
         async def limited_receive():
             nonlocal remaining
@@ -133,13 +134,23 @@ def create_app(root: Path, *, admin_key=None, engine=None):
     if admin_key is not None and (len(admin_key) < 32 or not admin_key.isascii()):
         raise ValueError('Admin key must have at least 32 ASCII characters')
 
+    admissions = BoundedSemaphore(2)
+
+    def supervise(stop):
+        while not stop.is_set():
+            try:
+                jobs.work(root, engine, stop, partial(store.audit, root))
+            except Exception as exc:
+                logging.error('Worker interrupted: %s; restarting with recovery', type(exc).__name__)
+            stop.wait(1)
+
     @asynccontextmanager
     async def lifespan(app):
         if engine is None:
             yield
             return
         stop = Event()
-        thread = Thread(target=jobs.work, args=(root,engine,stop,partial(store.audit,root)))
+        thread = Thread(target=supervise, args=(stop,))
         thread.start()
         try:
             yield
@@ -190,12 +201,12 @@ def create_app(root: Path, *, admin_key=None, engine=None):
     @app.get('/v1/admin/apps', dependencies=[Depends(admin)])
     def applications():
         with closing(store.connect(root)) as db:
-            return store.administer(root, db, 'list')
+            return store.administer(db, 'list')
 
     @app.post('/v1/admin/apps/{name}/{action}', dependencies=[Depends(admin)])
     def manage(name: str, action: str):
         with closing(store.connect(root)) as db:
-            return store.administer(root, db, action, name)
+            return store.administer(db, action, name)
 
     @app.post('/v1/registrations', status_code=201)
     async def register(request: Request):
@@ -240,18 +251,25 @@ def create_app(root: Path, *, admin_key=None, engine=None):
         with closing(store.connect(root)) as db:
             result = jobs.cancel(db,owner,job_id)
         request.state.fields['job_id'] = job_id
-        store.audit(root,'job_cancelled',**request.state.fields)
         return result
 
     @app.post('/v1/jobs', status_code=202)
     @app.post('/v1/inputs', status_code=202)
     async def submit(request: Request, owner=Depends(app_id)):
-        data, audio, images = await submission(request)
-        def enqueue():
-            with closing(store.connect(root)) as db:
-                pub = resolve(db,owner,data,request.url.path.endswith('/inputs'))
-                return jobs.submit(db,root,owner,data,pub,audio,images)
-        result = await run_in_threadpool(enqueue)
+        # Reserve memory before parsing the upload, independently of persisted queue slots.
+        if not admissions.acquire(blocking=False):
+            raise HTTPException(429, 'Submissions busy', headers={'Retry-After': '5'})
+        try:
+            data, audio, images = await submission(request)
+
+            def enqueue():
+                with closing(store.connect(root)) as db:
+                    pub = resolve(db,owner,data,request.url.path.endswith('/inputs'))
+                    return jobs.submit(db,root,owner,data,pub,audio,images)
+
+            result = await run_in_threadpool(enqueue)
+        finally:
+            admissions.release()
         request.state.fields.update(job_id=result['job_id'],**{k:data[k] for k in ('decision_suite','decision','version') if k in data})
         return result
 

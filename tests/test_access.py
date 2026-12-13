@@ -48,6 +48,10 @@ def test_short_declared_length_cannot_bypass_actual_limit(tmp_path):
         response = client.post('/v1/registrations', content=b' ' * (MAX_JSON + 1),
                                headers={**bearer('untrusted'), 'Content-Length':'1'})
         assert response.status_code == 413
+        response = client.post('/v1/registrations', content=b' ' * (MAX_JSON + 1),
+                               headers={**bearer('untrusted'), 'Content-Length':'1',
+                                        'Content-Type':'multipart/form-data; boundary=unused'})
+        assert response.status_code == 413
 
 
 def test_interrupted_append_preserves_following_records(tmp_path, capsys):

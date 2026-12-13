@@ -73,3 +73,5 @@ def test_local_cpu_pipeline(tmp_path):
         assert 'red' in wait_for_result(reused)['answer'].lower()
     events = list(store.log_entries(tmp_path, 'demo'))
     assert {e['job_id'] for e in events if e['event'] == 'job_completed'} == {job['job_id'], reused['job_id']}
+    fetched = {e['job_id'] for e in events if e.get('job_status') == 'completed'}
+    assert fetched == {job['job_id'], reused['job_id']}

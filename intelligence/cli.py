@@ -121,7 +121,7 @@ def local(args, root):
         return {'worker_locked':running,'jobs':state}
     if cmd == 'app':
         with closing(store.connect(root)) as db:
-            return store.administer(root,db,args.action,getattr(args,'name',None))
+            return store.administer(db,args.action,getattr(args,'name',None))
     with process_lock(root):
         if cmd == 'benchmark':
             from .benchmark import benchmark
@@ -213,10 +213,12 @@ def run(args):
         return local(args,store.data_dir())
     url = url or 'http://127.0.0.1:8787'
     parsed = httpx.URL(url)
-    if parsed.scheme != 'https' and not (parsed.scheme=='http' and parsed.host in ('localhost','127.0.0.1','::1')):
+    loopback = parsed.host in ('localhost', '127.0.0.1', '::1')
+    if parsed.scheme != 'https' and not (parsed.scheme == 'http' and loopback):
         raise ValueError('Use HTTPS outside loopback')
     key = secret('ADMIN_KEY' if admin else 'INVITE' if getattr(args,'action',None)=='register' else 'API_KEY')
-    with httpx.Client(base_url=url,timeout=60,headers={'Authorization':'Bearer '+key}) as client:
+    with httpx.Client(base_url=url, timeout=60, trust_env=not loopback,
+                      headers={'Authorization': 'Bearer ' + key}) as client:
         return remote(args,client)
 
 

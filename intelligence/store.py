@@ -62,6 +62,8 @@ def audit(root, event, **fields):
             encoded = prefix + (line + '\n').encode()
             if stream.write(encoded) != len(encoded):
                 raise OSError('short audit write')
+            if event in ('job_completed', 'job_failed', 'job_cancelled'):
+                os.fdatasync(fd)
         return True
     except OSError as exc:
         print(f'Audit write failed: {exc.strerror or exc}', file=sys.stderr)
@@ -125,13 +127,12 @@ def provision(db, name, invitation=None):
     return {'id':app_id, 'name':name, 'status':'active', 'api_key':key}
 
 
-def administer(root, db, action, name=None):
+def administer(db, action, name=None):
     if action == 'list':
         return [dict(row) for row in db.execute('SELECT id,name,status FROM apps ORDER BY name')]
     check_name(name)
     if action == 'create':
         return provision(db, name)
-    cancelled = []
     with db:
         db.execute('BEGIN IMMEDIATE')
         row = db.execute('SELECT id,name,status FROM apps WHERE name=?', (name,)).fetchone()
@@ -157,9 +158,7 @@ def administer(root, db, action, name=None):
             if action == 'revoke':
                 from .jobs import cancel_pending
                 db.execute('UPDATE apps SET key_hash=NULL WHERE name=?', (name,))
-                cancelled = cancel_pending(db, app['id'])
+                cancel_pending(db, app['id'])
         else:
             raise HTTPException(404, 'Unknown operation')
-    for job_id in cancelled:
-        audit(root, 'job_cancelled', job_id=job_id, app_id=app['id'], app_name=name)
     return app
