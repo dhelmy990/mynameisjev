@@ -219,3 +219,26 @@ Each upload accepts one MP3 up to 10 minutes and four PNG, JPEG or WebP images u
 ### CPU tuning
 
 Stop the service first. Place a recording of “The number is seven” at `benchmark.mp3` inside the data directory. Run `intelligence benchmark --json` on the Latitude 3420. The benchmark compares CPU thread and batch settings on text, MP3 with an image, and a mixed decision suite. If the measured settings qualify, start with `intelligence serve --profile latitude-3420`. Otherwise keep `--profile default`. Both profiles use the same model and API.
+
+## Deploy a release remotely
+
+On the configured server, production follows the latest stable GitHub release published by `dhelmy990`. Regular pushes, drafts and prereleases leave the running service alone. From any network, push your tested commit and publish a new `vMAJOR.MINOR.PATCH` release on the [Releases page](https://github.com/dhelmy990/mynameisjev/releases/new), targeting `development`. Or, from the repository with the owner’s GitHub CLI login:
+
+```bash
+git push origin development
+gh release create v0.1.1 --target "$(git rev-parse HEAD)" --generate-notes
+```
+
+Choose a new version number each time. GitHub Actions tests the exact release commit. The server checks GitHub approximately every five minutes, stages a separate Python environment with `uv.lock`, waits for an idle queue, and restarts the API. Expect a short interruption while the models load. The updater checks the local `/v1/me` authentication challenge. Failed startup restores the previous environment; publish a new release to retry.
+
+The server retains its existing models, binaries, application database and audit log. Deploy backward-compatible database changes only: automatic rollback switches application code, not database contents. The updater and systemd units are host-managed; changing them requires separate operator review. No GitHub runner or deployment key is installed on the server.
+
+On the host, inspect the last deployment or trigger a check immediately:
+
+```bash
+cat ~/.local/share/intelligence/deployment.json
+journalctl --user -u intelligence-update.service -n 30
+systemctl --user start intelligence-update.service
+```
+
+To roll back remotely after a successful deployment, publish a **new** stable release targeting a known-good commit that contains the release workflow. Keep the prior release tag unchanged.

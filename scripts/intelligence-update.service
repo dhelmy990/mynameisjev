@@ -1,0 +1,12 @@
+[Unit]
+Description=Install tested mynameisjev releases
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/intelligence
+Environment=PATH=%h/.local/share/intelligence/bin:/usr/bin:/bin
+Environment=GIT_TERMINAL_PROMPT=0
+ExecStart=/usr/bin/python3 %h/.local/share/intelligence/bin/deploy.py
+NoNewPrivileges=true
+UMask=0077
+TimeoutStartSec=20min
