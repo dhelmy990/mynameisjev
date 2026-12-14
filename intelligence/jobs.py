@@ -355,7 +355,10 @@ def _execute(db, root, engine, job, audit):
                 images = [folder / name for name in json.loads(job['images'])]
                 start = monotonic()
                 try:
-                    answers = engine.infer(questions, text, images, timeout=_remaining(deadline))
+                    field_v1 = (job['app_name'], job['kind'], job['name'], job['version']) == (
+                        'captain_kostas', 'decision', 'field-classification', 1)
+                    options = {'guide_first': True} if field_v1 else {}
+                    answers = engine.infer(questions, text, images, timeout=_remaining(deadline), **options)
                 finally:
                     fields['inference_ms'] = round((monotonic() - start) * 1000)
                 if not isinstance(answers, dict) or answers.keys() != questions.keys():

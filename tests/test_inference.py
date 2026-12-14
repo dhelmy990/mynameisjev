@@ -67,6 +67,20 @@ def model(tmp_path):
             runner.run(backend.close())
 
 
+def test_field_ranking_reuses_only_unchanged_guide(model):
+    engine, requests, _ = model
+    for text, question in [('first observation', JEV), ('second observation', JEV),
+                           ('third observation', {**JEV, 'instructions': ['revised guide']})]:
+        result = engine.infer({'answer': question}, text, [], guide_first=True)
+        assert result['answer']['choice'] == 'unknown'
+    primes = [r['prompt'] for r in requests if r.get('n_predict') == 0]
+    assert len(primes) == 2 and 'revised guide' in primes[1]
+    assert all('observation' not in prefix for prefix in primes)
+    reads = [r['prompt'] for r in requests if r.get('n_predict') == 1]
+    assert reads[1].startswith(primes[0]) and reads[2].startswith(primes[1])
+    assert 'second observation' in reads[1] and 'first observation' not in reads[1]
+
+
 @pytest.mark.parametrize("status", [503, 504, 529])
 def test_backend_outage_is_safe_and_retryable(model, monkeypatch, status):
     engine, _, _ = model

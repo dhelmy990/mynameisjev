@@ -4,6 +4,8 @@ Use the Intelligence Module API to run registered decisions against text, MP3 re
 
 The service runs on Linux with a local CPU inference worker. A single [llama.cpp b9670](https://github.com/ggml-org/llama.cpp/releases/tag/b9670) server hosts Qwen3.5-4B Q4_K_M and its vision projector. [OpenJev](https://github.com/jev-skills/openjev-multimodal) handles choice probabilities; [whisper.cpp](https://github.com/ggml-org/whisper.cpp) transcribes MP3s.
 
+For `captain_kostas` field classification v1, the worker reads the category guide first and reuses that model checkpoint across findings. Changing the guide or running another decision makes the next field request warm it again. Each finding is scored separately; previous answers are not reused.
+
 **Client setup:** use the HTTP endpoints directly, or install the CLI with `uv tool install git+https://github.com/dhelmy990/mynameisjev.git`. Ask the operator for the HTTPS base URL and set `INTELLIGENCE_URL`. For local testing the default URL is `http://127.0.0.1:8787`. See [operator setup](#operator-setup) to host the service.
 
 If you already have an application key, start with [Discover registered suites](#discover-registered-suites). Configure questions only when onboarding an application or publishing a new version.
